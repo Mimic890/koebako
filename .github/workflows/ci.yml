@@ -1,0 +1,109 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["[0-9]*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  # Тесты движка (Rust) и приложения (Kotlin, JVM). Красный тест не даёт собрать релиз.
+  test:
+    name: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: cargo test
+        run: cargo test --manifest-path engine/Cargo.toml
+
+      - name: kotlin test
+        run: ./gradlew testDebugUnitTest --console=plain
+
+  # Под каждую зелёную сборку main: следующий патч-тег и релиз с APK (его и забирает Obtainium).
+  # Пуш тега вручную собирает релиз ровно этому тегу.
+  apk:
+    name: apk
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: android sdk
+        run: |
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: version
+        id: v
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            latest=$(git tag -l | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            if [ -z "$latest" ]; then
+              version="0.1.0"
+            else
+              version="${latest%.*}.$(( ${latest##*.} + 1 ))"
+            fi
+          fi
+          echo "версия: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: модели
+        run: ./scripts/fetch-models.sh
+
+      - name: движок
+        run: ./scripts/build-engine.sh
+
+      - name: apk
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: ./gradlew assembleRelease --console=plain
+
+      - name: релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          if ! git rev-parse "refs/tags/$VERSION" >/dev/null 2>&1; then
+            git tag "$VERSION"
+            git push origin "$VERSION"
+          fi
+          cp app/build/outputs/apk/release/app-release.apk "koebako-$VERSION.apk"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "koebako-$VERSION.apk" --clobber
+          else
+            gh release create "$VERSION" "koebako-$VERSION.apk" --title "$VERSION" --generate-notes
+          fi

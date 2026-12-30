@@ -12,41 +12,16 @@ use tinyasr::{Event, Models, Options, Session};
 
 pub const SEP: char = '\u{1}';
 
-pub struct Host {
-    session: Session<'static>,
+/// Text accumulated from tinyasr events: final words as a pending delta and the not-yet-final rest.
+#[derive(Default)]
+pub struct TextState {
     partial: String,
     delta: String,
     has_words: bool,
 }
 
-impl Host {
-    pub fn new(models: &'static Models, lang: &str, low_cpu: bool, beam: usize) -> Result<Host, String> {
-        let t0 = Instant::now();
-        let opt = Options {
-            clock: Some(Box::new(move || t0.elapsed().as_secs_f64())),
-            low_cpu,
-            beam,
-            ..Default::default()
-        };
-        let session = Session::new(models, lang, opt)?;
-        Ok(Host { session, partial: String::new(), delta: String::new(), has_words: false })
-    }
-
-    /// Feed 16 kHz mono float samples; returns "delta<SEP>partial".
-    pub fn push(&mut self, pcm: &[f32]) -> String {
-        let events = self.session.push(pcm);
-        self.apply(events);
-        self.take()
-    }
-
-    /// End of audio: everything final.
-    pub fn finish(&mut self) -> String {
-        let events = self.session.finish();
-        self.apply(events);
-        self.take()
-    }
-
-    fn apply(&mut self, events: Vec<Event>) {
+impl TextState {
+    pub fn apply(&mut self, events: Vec<Event>) {
         for ev in events {
             match ev {
                 Event::Commit(words) => {
@@ -75,8 +50,42 @@ impl Host {
         }
     }
 
-    fn take(&mut self) -> String {
+    /// "delta<SEP>partial"; clears the delta.
+    pub fn take(&mut self) -> String {
         format!("{}{}{}", std::mem::take(&mut self.delta), SEP, self.partial)
+    }
+}
+
+pub struct Host {
+    session: Session<'static>,
+    text: TextState,
+}
+
+impl Host {
+    pub fn new(models: &'static Models, lang: &str, low_cpu: bool, beam: usize) -> Result<Host, String> {
+        let t0 = Instant::now();
+        let opt = Options {
+            clock: Some(Box::new(move || t0.elapsed().as_secs_f64())),
+            low_cpu,
+            beam,
+            ..Default::default()
+        };
+        let session = Session::new(models, lang, opt)?;
+        Ok(Host { session, text: TextState::default() })
+    }
+
+    /// Feed 16 kHz mono float samples; returns "delta<SEP>partial".
+    pub fn push(&mut self, pcm: &[f32]) -> String {
+        let events = self.session.push(pcm);
+        self.text.apply(events);
+        self.text.take()
+    }
+
+    /// End of audio: everything final.
+    pub fn finish(&mut self) -> String {
+        let events = self.session.finish();
+        self.text.apply(events);
+        self.text.take()
     }
 }
 
@@ -244,4 +253,55 @@ fn pin_big_cores() -> i32 {
 #[cfg(not(target_os = "android"))]
 fn pin_big_cores() -> i32 {
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tinyasr::Word;
+
+    fn w(text: &str, join: bool) -> Word {
+        Word { text: text.into(), start: 0.0, end: 1.0, join }
+    }
+
+    #[test]
+    fn commit_words_get_spaces_and_joins_do_not() {
+        let mut t = TextState::default();
+        t.apply(vec![Event::Commit(vec![w("Привет", false)])]);
+        t.apply(vec![Event::Commit(vec![w(",", true), w("мир", false)])]);
+        assert_eq!(t.take(), "Привет, мир\u{1}");
+    }
+
+    #[test]
+    fn take_clears_delta_but_keeps_words_state() {
+        let mut t = TextState::default();
+        t.apply(vec![Event::Commit(vec![w("раз", false)])]);
+        assert_eq!(t.take(), "раз\u{1}");
+        t.apply(vec![Event::Commit(vec![w("два", false)])]);
+        assert_eq!(t.take(), " два\u{1}");
+    }
+
+    #[test]
+    fn partial_replaces_previous_and_chains_open_tail() {
+        let mut t = TextState::default();
+        t.apply(vec![Event::Partial { open: vec![w("покажи", false)], tail: vec![w("мне", false)] }]);
+        assert_eq!(t.take(), "\u{1}покажи мне");
+        t.apply(vec![Event::Partial { open: vec![w("покажи", false), w("мне", false)], tail: vec![w("все", false)] }]);
+        assert_eq!(t.take(), "\u{1}покажи мне все");
+    }
+
+    #[test]
+    fn partial_after_commit_is_separate() {
+        let mut t = TextState::default();
+        t.apply(vec![Event::Commit(vec![w("Готово", false)])]);
+        t.apply(vec![Event::Partial { open: vec![w("дальше", false)], tail: vec![] }]);
+        assert_eq!(t.take(), "Готово\u{1}дальше");
+    }
+
+    #[test]
+    fn eou_and_replace_are_ignored() {
+        let mut t = TextState::default();
+        t.apply(vec![Event::Eou { at: 1.0, p: 0.9 }, Event::Replace(vec![w("x", false)])]);
+        assert_eq!(t.take(), "\u{1}");
+    }
 }

@@ -22,7 +22,6 @@ import android.widget.TextView
  */
 class VoiceImeService : InputMethodService() {
     private val main = Handler(Looper.getMainLooper())
-    private val langs = listOf("ru", "en", "uk")
 
     private lateinit var status: TextView
     private lateinit var micButton: Button
@@ -133,12 +132,8 @@ class VoiceImeService : InputMethodService() {
     private fun applyText(delta: String, partial: String) {
         if (delta.isNotEmpty()) {
             val ic = currentInputConnection
-            var t = delta
-            if (ic != null) {
-                val before = ic.getTextBeforeCursor(1, 0)?.toString().orEmpty()
-                if (before.isNotEmpty() && before.last().isLetterOrDigit() && t.first().isLetterOrDigit()) t = " $t"
-                ic.commitText(t, 1)
-            }
+            val t = spacedAfter(ic?.getTextBeforeCursor(1, 0)?.toString().orEmpty(), delta)
+            ic?.commitText(t, 1)
             committed += t
             status.text = partial
         } else {
@@ -147,7 +142,7 @@ class VoiceImeService : InputMethodService() {
     }
 
     private fun cycleLang() {
-        lang = langs[(langs.indexOf(lang) + 1) % langs.size]
+        lang = LANGS[(LANGS.indexOf(lang) + 1) % LANGS.size]
         getSharedPreferences("koebako", Context.MODE_PRIVATE).edit().putString("lang", lang).apply()
         updateButtons()
         if (listener != null) {

@@ -70,7 +70,7 @@ class VoiceRecognizer : RecognitionService() {
         listener = null
         l.stop()
         l.drain { delta, p -> take(delta, p) }
-        val text = full()
+        val text = fullText(committed, partial)
         if (text.isEmpty()) {
             send(cb) { error(SpeechRecognizer.ERROR_NO_MATCH) }
         } else {
@@ -97,7 +97,7 @@ class VoiceRecognizer : RecognitionService() {
     private fun take(delta: String, p: String) {
         committed += delta
         partial = p
-        val text = full()
+        val text = fullText(committed, partial)
         val cb = callback ?: return
         if (text.isEmpty()) return
         if (!began) {
@@ -108,13 +108,6 @@ class VoiceRecognizer : RecognitionService() {
             putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(text))
         }
         send(cb) { partialResults(b) }
-    }
-
-    private fun full(): String = if (partial.isEmpty()) committed.trim() else "$committed $partial".trim()
-
-    private fun langOf(tag: String?): String {
-        val primary = tag?.substringBefore('-')?.lowercase()
-        return if (primary in setOf("ru", "en", "uk")) primary!! else "ru"
     }
 
     private fun send(cb: Callback, block: Callback.() -> Unit) {
